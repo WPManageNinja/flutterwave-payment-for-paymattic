@@ -22,6 +22,8 @@ require_once FLUTTERWAVE_PAYMENT_FOR_PAYMATTIC_DIR . '/API/IPN.php';
 
 class FlutterwaveProcessor
 {
+    private const SETTLED_STATUSES = ['paid', 'refunded', 'partially-refunded'];
+
     public $method = 'flutterwave';
 
     protected $form;
@@ -235,52 +237,92 @@ class FlutterwaveProcessor
     }
     public function handleSessionRedirectBack($data)
     {
+        $this->confirmPayment(Arr::get($data, 'transaction_id'));
+    }
 
-        $submissionId = intval($data['wppayform_payment']);
-        $submission = (new Submission())->getSubmission($submissionId);
-        $transaction = $this->getLastTransaction($submissionId);
-
-        $transactionId = Arr::get($data, 'transaction_id');
-        $paymentStatus = Arr::get($data, 'status');
-
-        $payment = (new IPN())->makeApiCall('transactions/' . $transactionId . '/verify', [], $submission->form_id);
-
-        if (!$payment || is_wp_error($payment)) {
-            return;
+    /**
+     * Confirm a payment for the return URL and for the webhook.
+     *
+     * The caller gives only the Flutterwave transaction ID, which is not trusted. The status,
+     * the reference, the amount and the currency come from the Flutterwave API.
+     *
+     * @param int|string $vendorTransactionId
+     * @return \WP_Error|null WP_Error when Flutterwave cannot verify the transaction.
+     */
+    public function confirmPayment($vendorTransactionId)
+    {
+        $vendorTransactionId = absint($vendorTransactionId);
+        if (!$vendorTransactionId) {
+            return null;
         }
 
+        $payment = (new IPN())->makeApiCall('transactions/' . $vendorTransactionId . '/verify', [], false);
         if (is_wp_error($payment)) {
-            do_action('wppayform_log_data', [
-                'form_id' => $submission->form_id,
-                'submission_id' => $submission->id,
-                'type' => 'info',
-                'created_by' => 'PayForm Bot',
-                'content' => $payment->get_error_message()
-            ]);
+            return $payment;
         }
 
-        $transaction = $this->getLastTransaction($submissionId);
-
-        if (!$transaction || $transaction->payment_method != $this->method || $transaction->status === 'paid') {
-            return;
+        $charge = Arr::get((array) $payment, 'data');
+        if (!is_array($charge)) {
+            return new \WP_Error('flutterwave_invalid_response', 'Invalid flutterwave API response');
         }
 
-        do_action('wppayform/form_submission_activity_start', $transaction->form_id);
+        // handleRedirect() sends the submission hash as tx_ref. This links the payment to one submission.
+        $txRef = sanitize_text_field((string) Arr::get($charge, 'tx_ref'));
+        $submission = $txRef ? Submission::where('submission_hash', $txRef)->first() : null;
+        if (!$submission) {
+            return null;
+        }
 
-        if ($paymentStatus === 'successful') {
-            $status = 'paid';
-        } else if ($paymentStatus === 'failed') {
-            $status = 'failed';
-        } else {
-            $status = 'pending';
+        $transaction = $this->getLastTransaction($submission->id);
+        if (
+            !$transaction ||
+            $transaction->payment_method != $this->method ||
+            $transaction->payment_mode != $this->getPaymentMode() ||
+            in_array($transaction->status, self::SETTLED_STATUSES, true)
+        ) {
+            return null;
         }
 
         $updateData = [
-            'payment_note'     => maybe_serialize($payment),
-            'charge_id'        => $transactionId,
+            'payment_note' => maybe_serialize($payment),
+            'charge_id'    => $vendorTransactionId,
         ];
 
-        $this->markAsPaid($status, $updateData, $transaction);
+        $chargeStatus = Arr::get($charge, 'status');
+        if ($chargeStatus === 'failed') {
+            $this->updatePaymentStatus('failed', $updateData, $transaction);
+            return null;
+        }
+
+        if (!in_array($chargeStatus, ['successful', 'succeeded'], true)) {
+            return null;
+        }
+
+        $paidAmount = (int) round((float) Arr::get($charge, 'amount') * 100);
+        $paidCurrency = strtoupper((string) Arr::get($charge, 'currency'));
+
+        if ($paidCurrency !== strtoupper($submission->currency) || $paidAmount < (int) $transaction->payment_total) {
+            do_action('wppayform_log_data', [
+                'form_id'       => $submission->form_id,
+                'submission_id' => $submission->id,
+                'type'          => 'activity',
+                'created_by'    => 'Paymattic BOT',
+                'title'         => 'flutterwave Payment Mismatch',
+                'content'       => sprintf(
+                    /* translators: 1: Flutterwave transaction ID, 2: paid amount, 3: paid currency, 4: expected amount, 5: expected currency */
+                    __('Flutterwave transaction %1$s paid %2$s %3$s, but %4$s %5$s was expected. The payment was not confirmed.', 'flutterwave-payment-for-paymattic'),
+                    $vendorTransactionId,
+                    number_format($paidAmount / 100, 2, '.', ''),
+                    sanitize_text_field($paidCurrency),
+                    number_format($transaction->payment_total / 100, 2, '.', ''),
+                    $submission->currency
+                )
+            ]);
+            return null;
+        }
+
+        $this->updatePaymentStatus('paid', $updateData, $transaction);
+        return null;
     }
 
     public function handleRefund($refundAmount, $submission, $vendorTransaction)
@@ -328,38 +370,68 @@ class FlutterwaveProcessor
         return $transaction;
     }
 
-    public function markAsPaid($status, $updateData, $transaction)
+    /**
+     * @param string $status 'paid' or 'failed', from a verified Flutterwave response
+     */
+    private function updatePaymentStatus($status, $updateData, $transaction)
     {
         $submissionModel = new Submission();
         $submission = $submissionModel->getSubmission($transaction->submission_id);
+        $lockedStatuses = array_merge(self::SETTLED_STATUSES, [$status]);
 
         $formDataRaw = $submission->form_data_raw;
         $formDataRaw['flutterwave_ipn_data'] = $updateData;
-        $submissionData = array(
-            'payment_status' => $status,
-            'form_data_raw' => maybe_serialize($formDataRaw),
-            'updated_at' => current_time('Y-m-d H:i:s')
-        );
 
-        $submissionModel->where('id', $transaction->submission_id)->update($submissionData);
+        // The return URL and the webhook can run at the same time. Only the request that
+        // changes this row continues, so the payment hooks fire one time.
+        $claimed = $submissionModel->where('id', $transaction->submission_id)
+            ->whereNotIn('payment_status', $lockedStatuses)
+            ->update(array(
+                'payment_status' => $status,
+                'form_data_raw'  => maybe_serialize($formDataRaw),
+                'updated_at'     => current_time('Y-m-d H:i:s')
+            ));
 
         $transactionModel = new Transaction();
-        $data = array(
-            'charge_id' => $updateData['charge_id'],
-            'payment_note' => $updateData['payment_note'],
-            'status' => $status,
-            'updated_at' => current_time('Y-m-d H:i:s')
-        );
-        $transactionModel->where('id', $transaction->id)->update($data);
+        $transactionModel->where('id', $transaction->id)
+            ->whereNotIn('status', $lockedStatuses)
+            ->update(array(
+                'charge_id'    => $updateData['charge_id'],
+                'payment_note' => $updateData['payment_note'],
+                'status'       => $status,
+                'updated_at'   => current_time('Y-m-d H:i:s')
+            ));
 
-        $transaction = $transactionModel->getTransaction($transaction->id);
+        if (!$claimed) {
+            return;
+        }
+
+        $submission = $submissionModel->getSubmission($transaction->submission_id);
+        $transaction = $this->getLastTransaction($transaction->submission_id);
+
+        // Pro registers the email notifications of the form on this hook.
+        do_action('wppayform/form_submission_activity_start', $transaction->form_id);
+
+        if ($status === 'paid') {
+            /* translators: %s: Flutterwave transaction ID */
+            $content = __('Transaction Marked as paid and flutterwave Transaction ID: %s', 'flutterwave-payment-for-paymattic');
+        } else {
+            /* translators: %s: Flutterwave transaction ID */
+            $content = __('Transaction Marked as failed and flutterwave Transaction ID: %s', 'flutterwave-payment-for-paymattic');
+        }
+
         SubmissionActivity::createActivity(array(
             'form_id' => $transaction->form_id,
             'submission_id' => $transaction->submission_id,
             'type' => 'info',
             'created_by' => 'PayForm Bot',
-            'content' => sprintf(__('Transaction Marked as paid and flutterwave Transaction ID: %s', 'flutterwave-payment-for-paymattic'), $data['charge_id'])
+            'content' => sprintf($content, $updateData['charge_id'])
         ));
+
+        if ($status === 'failed') {
+            do_action('wppayform/form_payment_failed', $submission, $transaction->form_id, $transaction, $this->method);
+            return;
+        }
 
         do_action('wppayform/form_payment_success_flutterwave', $submission, $transaction, $transaction->form_id, $updateData);
         do_action('wppayform/form_payment_success', $submission, $transaction, $transaction->form_id, $updateData);
