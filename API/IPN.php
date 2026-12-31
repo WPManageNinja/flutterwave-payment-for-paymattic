@@ -30,17 +30,7 @@ class IPN
             return;
         }
 
-        // Set initial post data to empty string
-        $post_data = '';
-
-        // Fallback just in case post_max_size is lower than needed
-        if (ini_get('allow_url_fopen')) {
-            $post_data = file_get_contents('php://input');
-        } else {
-            // If allow_url_fopen is not enabled, then make sure that post_max_size is large enough
-            ini_set('post_max_size', '12M');
-        }
-
+        $post_data = file_get_contents('php://input');
         $data =  json_decode($post_data);
 
         if (!isset($data->event, $data->data)) {
