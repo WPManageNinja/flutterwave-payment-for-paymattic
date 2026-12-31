@@ -7,16 +7,15 @@ if (!defined('ABSPATH')) {
 }
 
 use WPPayForm\Framework\Support\Arr;
-use WPPayForm\App\Models\Submission;
 use FlutterwavePaymentForPaymattic\Settings\FlutterwaveSettings;
-use WPPayForm\App\Models\Transaction;
 
 
 class IPN
 {
     public function init()
     {
-        $this->verifyIPN();
+        // The addon starts on init. Wait until all payment listeners are registered.
+        add_action('wp_loaded', array($this, 'verifyIPN'));
     }
 
     public function verifyIPN()
@@ -44,7 +43,7 @@ class IPN
 
         $data =  json_decode($post_data);
 
-        if (!property_exists($data, 'event')) {
+        if (!isset($data->event, $data->data)) {
             return;
         }
 
@@ -73,41 +72,13 @@ class IPN
 
     protected function handlePaymentPaid($data)
     {
-        $transactionId = $data->id;
+        // The payload is not signed. Use only the ID, and get the payment from the Flutterwave API.
+        $result = (new FlutterwaveProcessor())->confirmPayment(isset($data->id) ? $data->id : 0);
 
-        if (!$data->status == 'successful') {
-            return;
+        if (is_wp_error($result)) {
+            // An error status lets Flutterwave send the webhook again.
+            wp_send_json_error(['message' => 'Payment verification failed'], 500);
         }
-
-        //get transaction from database
-        $transaction = Transaction::where('charge_id', $transactionId)
-            ->where('payment_method', 'flutterwave')
-            ->first();
-
-        if (!$transaction || $transaction->payment_method != 'flutterwave' || $transaction->status === 'paid') {
-            return;
-        }
-
-        $submissionModel = new Submission();
-        $submission = $submissionModel->getSubmission($transaction->submission_id);
-
-        $payment = $this->makeApiCall('transactions/' . $transactionId . '/verify', [], $submission->form_id);
-
-        if (!$payment || is_wp_error($payment)) {
-            return;
-        }
-
-        do_action('wppayform/form_submission_activity_start', $transaction->form_id);
-
-        $status = 'paid';
-
-        $updateData = [
-            'payment_note'     => maybe_serialize($data),
-            'charge_id'        => sanitize_text_field($transactionId),
-        ];
-
-        $flutterwaveProcessor = new FlutterwaveProcessor();
-        $flutterwaveProcessor->markAsPaid($status, $updateData, $transaction);
     }
 
     public function makeApiCall($path, $args, $formId, $method = 'GET')
